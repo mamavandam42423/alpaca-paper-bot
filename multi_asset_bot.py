@@ -18,6 +18,7 @@ multi_asset_bot.py
 from __future__ import annotations
 
 import csv
+import html
 import json
 import math
 import os
@@ -77,6 +78,10 @@ GEMINI_FALLBACK_MODELS = [
 FINNHUB_API_KEY = _env("FINNHUB_API_KEY")
 FRED_API_KEY = _env("FRED_API_KEY")
 DATA_DIR = _env("DATA_DIR") or "."
+TELEGRAM_BOT_TOKEN = _env("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = _env("TELEGRAM_CHAT_ID")
+TELEGRAM_TIMEOUT_SEC = 10
+TELEGRAM_MAX_CHARS = 4000
 
 STATE_FILE = os.path.join(DATA_DIR, "bot_state.json")
 TRADES_CSV = os.path.join(DATA_DIR, "trades.csv")
@@ -179,7 +184,7 @@ AI_FIELDS = [
 # Logging & small helpers
 # =============================================================================
 
-_SECRETS = [s for s in (ALPACA_API_KEY, ALPACA_SECRET_KEY, GEMINI_API_KEY, FINNHUB_API_KEY, FRED_API_KEY) if s and len(s) >= 6]
+_SECRETS = [s for s in (ALPACA_API_KEY, ALPACA_SECRET_KEY, GEMINI_API_KEY, FINNHUB_API_KEY, FRED_API_KEY, TELEGRAM_BOT_TOKEN) if s and len(s) >= 6]
 
 
 def _redact(text: str) -> str:
@@ -756,6 +761,26 @@ class SwingBot:
         return self.http_get_json(f"Finnhub {path}", FINNHUB_BASE + path, params=params,
                                   headers={"X-Finnhub-Token": FINNHUB_API_KEY})
 
+    def send_telegram(self, text: str, silent: bool = False) -> None:
+        if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+            return
+        try:
+            if len(text) > TELEGRAM_MAX_CHARS:
+                text = text[:TELEGRAM_MAX_CHARS - 3] + "..."
+            url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+            payload = {
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_notification": bool(silent),
+                "link_preview_options": {"is_disabled": True},
+            }
+            resp = self.http.post(url, json=payload, timeout=TELEGRAM_TIMEOUT_SEC)
+            if resp.status_code != 200:
+                log(f"Telegram alert HTTP {resp.status_code}: {resp.text[:200]}", "WARN")
+        except Exception as exc:  # noqa: BLE001
+            log(f"Telegram alert failed: {type(exc).__name__}: {str(exc)[:200]}", "WARN")
+
     # ------------------------------------------------------------ Market data
     def _bars_df(self, barset: Any, symbol: str) -> Optional[pd.DataFrame]:
         try:
@@ -1272,6 +1297,14 @@ class SwingBot:
         log(f"OPENED {symbol}: qty={qty:.8g} @ {fmt_px(price)} cost=${cost:.2f} fee=${entry_fee:.4f} "
             f"stop={fmt_px(price * (1 - stop_pct))} (-{stop_pct * 100:.2f}%) "
             f"target={fmt_px(price * (1 + tp_pct))} (+{tp_pct * 100:.2f}%) cash=${self.state['wallet']['cash']:.2f}")
+        self.send_telegram(
+            f"<b>TRADE OPENED: {html.escape(symbol)}</b>\n"
+            f"Entry: <code>{html.escape(fmt_px(price))}</code> | Cost: <code>${cost:.2f}</code>\n"
+            f"Stop-Loss: <code>{html.escape(fmt_px(price * (1.0 - stop_pct)))}</code> (-{stop_pct * 100:.2f}%)\n"
+            f"Take-Profit: <code>{html.escape(fmt_px(price * (1.0 + tp_pct)))}</code> (+{tp_pct * 100:.2f}%)\n"
+            f"Remaining Cash: <code>${self.state['wallet']['cash']:.2f}</code>",
+            silent=False,
+        )
         return True
 
     def book_exit(self, symbol: str, qty_closed: float, exit_price: float, reason: str, full: bool) -> None:
@@ -1333,6 +1366,13 @@ class SwingBot:
             self.state["cooldowns"][symbol] = iso(until)
             log(f"{symbol}: {STOP_COOLDOWN_HOURS}h cooldown until {iso(until)}")
         save_state(self.state)
+        self.send_telegram(
+            f"<b>TRADE CLOSED: {html.escape(symbol)}</b> ({html.escape(reason)})\n"
+            f"Exit: <code>{html.escape(fmt_px(exit_price))}</code>\n"
+            f"Gross P&amp;L: <code>${gross:+.4f}</code> | Fees: <code>${fees:.4f}</code> | Net P&amp;L: <code>${net:+.4f}</code>\n"
+            f"Cash: <code>${float(wallet['cash']):.2f}</code> | Record: <code>W{wallet['wins']}/L{wallet['losses']}</code>",
+            silent=False,
+        )
 
     def close_position(self, symbol: str, reason: str, alpaca_pos: Any, mark: float) -> bool:
         pos = self.state["positions"].get(symbol)
@@ -1387,12 +1427,20 @@ class SwingBot:
         if drawdown >= MAX_DRAWDOWN_PAUSE_PCT:
             reasons.append(f"drawdown from peak {drawdown * 100:.2f}% >= {MAX_DRAWDOWN_PAUSE_PCT * 100:.0f}%")
         paused = bool(reasons)
-        if paused != bool(risk.get("entries_paused")):
+        prev_paused = bool(risk.get("entries_paused"))
+        if paused != prev_paused:
             log(f"KILL SWITCH {'ENGAGED' if paused else 'RELEASED'}: {'; '.join(reasons) or 'risk back within limits'}",
                 "WARN")
         risk["entries_paused"] = paused
         risk["pause_reason"] = "; ".join(reasons)
         risk["last_equity"] = equity
+        if paused and not prev_paused:
+            self.send_telegram(
+                f"<b>KILL SWITCH PAUSED</b>\n"
+                f"Reason: {html.escape('; '.join(reasons))}\n"
+                f"Equity: <code>${equity:.2f}</code> | Peak: <code>${risk['peak_equity']:.2f}</code>",
+                silent=False,
+            )
 
     def in_cooldown(self, symbol: str) -> bool:
         until = parse_iso(self.state["cooldowns"].get(symbol))
@@ -1473,6 +1521,24 @@ class SwingBot:
         keep = (decision is not None and decision.decision == "APPROVE"
                 and decision.confidence >= AI_REVIEW_MIN_CONFIDENCE and trend_intact and not severe)
         self.log_ai(symbol, "weekly_review", model, decision, None, "EXTEND" if keep else "EXIT")
+        if decision is not None:
+            flags_str = ", ".join(decision.risk_flags) if decision.risk_flags else "none"
+            self.send_telegram(
+                f"<b>GATE 3 (7-DAY REVIEW): {html.escape(symbol)}</b> — {html.escape(decision.decision)} "
+                f"({'EXTEND' if keep else 'EXIT'})\n"
+                f"Confidence: <code>{decision.confidence}</code> | Sentiment: <code>{decision.sentiment:+.2f}</code>\n"
+                f"Risk Flags: <code>{html.escape(flags_str)}</code>\n"
+                f"Reason: {html.escape(decision.reason)}",
+                silent=not keep,
+            )
+        else:
+            self.send_telegram(
+                f"<b>GATE 3 (7-DAY REVIEW): {html.escape(symbol)}</b> — VETO (EXIT)\n"
+                f"Confidence: <code>0</code> | Sentiment: <code>+0.00</code>\n"
+                f"Risk Flags: <code>ai_unavailable</code>\n"
+                f"Reason: {html.escape(f'Gemini unavailable ({model}); fail-safe veto.')}",
+                silent=True,
+            )
         if keep:
             entry = float(pos["entry_price"])
             pos["review_due"] = iso(now_utc() + timedelta(hours=REVIEW_EXTENSION_HOURS))
@@ -1591,11 +1657,26 @@ class SwingBot:
             if decision is None:
                 log(f"G3 veto {symbol}: Gemini unavailable ({model}); fail-safe veto.", "WARN")
                 self.log_ai(symbol, "entry", model, None, cand["score"], "SKIP_AI_UNAVAILABLE")
+                self.send_telegram(
+                    f"<b>GATE 3 VETO: {html.escape(symbol)}</b>\n"
+                    f"Confidence: <code>0</code> | Sentiment: <code>+0.00</code>\n"
+                    f"Risk Flags: <code>ai_unavailable</code>\n"
+                    f"Reason: {html.escape(f'Gemini unavailable ({model}); fail-safe veto.')}",
+                    silent=True,
+                )
                 continue
             severe = severe_flags(decision.risk_flags)
             ok = (decision.decision == "APPROVE" and decision.confidence >= AI_MIN_CONFIDENCE
                   and decision.sentiment >= AI_MIN_SENTIMENT and not severe)
             self.log_ai(symbol, "entry", model, decision, cand["score"], "CANDIDATE" if ok else "REJECT")
+            flags_str = ", ".join(decision.risk_flags) if decision.risk_flags else "none"
+            self.send_telegram(
+                f"<b>GATE 3 {html.escape(decision.decision)}: {html.escape(symbol)}</b> ({'PASS' if ok else 'REJECT'})\n"
+                f"Confidence: <code>{decision.confidence}</code> | Sentiment: <code>{decision.sentiment:+.2f}</code>\n"
+                f"Risk Flags: <code>{html.escape(flags_str)}</code>\n"
+                f"Reason: {html.escape(decision.reason)}",
+                silent=not ok,
+            )
             log(f"G3 {symbol} via {model}: {decision.decision} conf={decision.confidence} "
                 f"sent={decision.sentiment:+.2f} flags={decision.risk_flags} -> {'PASS' if ok else 'REJECT'} | "
                 f"{decision.reason}")
@@ -1662,6 +1743,13 @@ class SwingBot:
             log("Startup reconciliation skipped (positions unavailable); will retry in monitoring loop.", "WARN")
         self.update_risk()
         save_state(self.state)
+        self.send_telegram(
+            f"<b>BOT STARTED</b> (Alpaca Paper)\n"
+            f"Virtual Equity: <code>${self.virtual_equity():.2f}</code> | "
+            f"Cash: <code>${float(self.state['wallet']['cash']):.2f}</code> | "
+            f"Open Positions: <code>{len(self.state['positions'])}</code>",
+            silent=True,
+        )
 
     def cycle(self) -> None:
         clock = retry_call("get_clock", self.trading.get_clock, attempts=3)
